@@ -88,6 +88,11 @@ class _MainShellState extends State<MainShell> {
   Timer? _pingTimer;
   Timer? _gpsWatchTimer;
   String? _mapSyncError;
+  /// When the last ping actually reached the server (success branch of _pushOnePingOnce), not just
+  /// when one was attempted. A silently-stale fix (device returns a cached/last-known position with
+  /// no exception — common indoors or with a weak lock) never trips the catch-block warning below,
+  /// so _startGpsWatch also watches this clock independently (see _gpsSignalStaleWarning).
+  DateTime? _lastGoodPingAt;
   LiveFleetSocket? _liveFleet;
   final GpsOutboxStore _gpsOutbox = GpsOutboxStore();
   final TicketOutboxStore _ticketOutbox = TicketOutboxStore();
@@ -776,7 +781,27 @@ class _MainShellState extends State<MainShell> {
       if (!ok && mounted) {
         _pingTimer?.cancel();
         setState(() => _gpsLost = true);
+        return;
       }
+      _checkGpsSignalStale();
+    });
+  }
+
+  /// Backend fails this phone over to LILYGO hardware after PHONE_GPS_STALE_TIMEOUT_MS (10s) with no
+  /// valid fresh fix — see Backend/Admin_Backend/config/gpsThresholds.js. Warn the attendant shortly
+  /// after that same point so the warning never depends on a ping actually throwing: a weak/indoor
+  /// fix can resolve to a stale cached position with no exception at all, leaving the catch-block
+  /// warning in _pushOnePingOnce untouched and the attendant never told anything is wrong.
+  static const _gpsStaleWarningThreshold = Duration(seconds: 13);
+
+  void _checkGpsSignalStale() {
+    final last = _lastGoodPingAt;
+    if (last == null || !mounted) return;
+    final staleFor = DateTime.now().difference(last);
+    if (staleFor < _gpsStaleWarningThreshold) return;
+    setState(() {
+      _mapSyncError =
+          'GPS signal lost — no location update in ${staleFor.inSeconds}s. Move to open sky or check your connection.';
     });
   }
 
@@ -911,6 +936,9 @@ class _MainShellState extends State<MainShell> {
 
   void _startPingLoop() {
     _pingTimer?.cancel();
+    // Grace period for the stale-signal watchdog (_checkGpsSignalStale) so a just-started session
+    // isn't flagged before its first ping has had a chance to land.
+    _lastGoodPingAt = DateTime.now();
     // Phone is the primary GPS source (see Backend/Admin_Backend/config/gpsThresholds.js —
     // PHONE_GPS_TIMEOUT_MS assumes ~3s cadence with headroom before LILYGO takes over).
     _pingTimer = Timer.periodic(const Duration(seconds: 3), (_) => _pushOnePing());
@@ -1025,6 +1053,7 @@ class _MainShellState extends State<MainShell> {
         }
       }
       unawaited(_flushGpsOutbox());
+      _lastGoodPingAt = DateTime.now();
       if (mounted) {
         setState(() {
           _mapSyncError = null;
