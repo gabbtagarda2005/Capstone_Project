@@ -1,12 +1,20 @@
+import { ADMIN_API_ORIGIN } from "@/lib/api";
+
 /**
  * Onboarding card for Android Bus Attendant app distribution.
- * Serves the built APK from this same origin (Backend/Admin_Backend routes/appDownload.js) —
- * override with VITE_ATTENDANT_PLAY_STORE_URL once a real Play Store listing exists.
+ * Serves the built APK from Backend/Admin_Backend routes/appDownload.js — override with
+ * VITE_ATTENDANT_PLAY_STORE_URL once a real Play Store listing exists.
+ *
+ * Uses ADMIN_API_ORIGIN (same base every other admin API call uses) rather than
+ * window.location.origin: on the Pi, Admin_Frontend and Admin_Backend sit behind one reverse
+ * proxy so the two happen to share an origin, but on Vercel+Render they're genuinely different
+ * origins with no rewrite — window.location.origin there resolved to the Vercel domain, which
+ * has no /api/download route at all, so the link 404'd.
  */
 export function AppDownloadCard() {
   const playUrl =
     (import.meta.env.VITE_ATTENDANT_PLAY_STORE_URL as string | undefined)?.trim() ||
-    `${window.location.origin}/api/download/attendant-app`;
+    `${ADMIN_API_ORIGIN}/api/download/attendant-app`;
   const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=0&data=${encodeURIComponent(playUrl)}`;
 
   return (
