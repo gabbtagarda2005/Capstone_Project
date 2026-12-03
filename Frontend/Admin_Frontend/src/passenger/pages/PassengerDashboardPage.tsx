@@ -772,16 +772,8 @@ function PassengerQuickEtaTile({
             <span className="pd-spa-eta-tile__bus-title">{row.busLabel}</span>
           </div>
           <div
-            className={
-              "pd-spa-eta-tile__status-pill" + (row.statusActive ? " pd-spa-eta-tile__status-pill--on" : "")
-            }
-          >
-            <span className="pd-spa-eta-tile__status-pill-dot" aria-hidden />
-            <span>{row.statusLabel}</span>
-          </div>
-          <div
             className={"pd-spa-eta-tile__gps-pill" + (gpsActive ? " pd-spa-eta-tile__gps-pill--active" : " pd-spa-eta-tile__gps-pill--lost")}
-            title="Dispatch status above is independent of this — a trip can stay active with no device reporting."
+            title="Whether this bus's GPS fix is currently fresh — independent of its dispatch status."
           >
             <span className="pd-spa-eta-tile__gps-pill-dot" aria-hidden />
             <span>{gpsActive ? "ACTIVE" : "GPS SIGNAL LOST"}</span>
