@@ -97,6 +97,21 @@ function mapBus(b) {
 
 const IMEI_RE = /^\d{15}$/;
 
+/**
+ * Shared coordinate gate for attendant-submitted reports (SOS, incident). Rejects anything that
+ * isn't a real GPS fix: missing/null, non-numeric (incl. numeric strings — the app always sends
+ * real numbers), out of lat/lng range, or the (0,0) "null island" pair a device reports before it
+ * has an actual fix. Used instead of a bare `=== undefined` check, which let all of those through.
+ */
+function isValidLatLng(latitude, longitude) {
+  if (typeof latitude !== "number" || typeof longitude !== "number") return false;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return false;
+  if (latitude < -90 || latitude > 90) return false;
+  if (longitude < -180 || longitude > 180) return false;
+  if (latitude === 0 && longitude === 0) return false;
+  return true;
+}
+
 function createBusesRouter(io) {
   const router = express.Router();
 
@@ -220,8 +235,8 @@ function createBusesRouter(io) {
       return res.status(400).json({ error: "Could not resolve operator id from token" });
     }
     const { latitude, longitude } = req.body || {};
-    if (latitude === undefined || longitude === undefined) {
-      return res.status(400).json({ error: "latitude, longitude required" });
+    if (!isValidLatLng(latitude, longitude)) {
+      return res.status(400).json({ error: "latitude and longitude are required" });
     }
     const rawLevel = String(req.body?.level ?? req.body?.alertLevel ?? "emergency")
       .trim()
@@ -323,8 +338,8 @@ function createBusesRouter(io) {
     if (!allowed.has(category)) {
       return res.status(400).json({ error: "category must be accident, mechanical, or traffic" });
     }
-    if (latitude === undefined || longitude === undefined) {
-      return res.status(400).json({ error: "latitude, longitude required" });
+    if (!isValidLatLng(latitude, longitude)) {
+      return res.status(400).json({ error: "latitude and longitude are required" });
     }
     try {
       const b = await Bus.findOne(q).select("busId plateNumber route").lean();

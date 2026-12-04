@@ -6,6 +6,25 @@
 const express = require("express");
 const { requireTicketIssuerJwt } = require("../middleware/requireTicketIssuerJwt");
 const IssuedTicketRecord = require("../models/IssuedTicketRecord");
+const Bus = require("../models/Bus");
+const { buildOperatorBusQuery } = require("../services/attendantGpsIngest");
+const liveDispatchStore = require("../services/liveDispatchStore");
+
+/**
+ * Raw "HH:mm" (Manila wall-clock — the Schedule board already stores it that way, no further
+ * timezone conversion needed) for the attendant's currently assigned bus, or null when unassigned
+ * or not yet dispatched today. TC-TD-04: the Home tab shows this, or "Not scheduled" when null —
+ * never a substitute time like the trip's creation time.
+ */
+async function resolveScheduledDepartureForSub(sub) {
+  const q = buildOperatorBusQuery(sub);
+  if (!q) return null;
+  const bus = await Bus.findOne(q).select("busId").lean();
+  if (!bus?.busId) return null;
+  const block = liveDispatchStore.listBlocks().find((b) => String(b.busId) === String(bus.busId));
+  const raw = block?.scheduledDeparture != null ? String(block.scheduledDeparture).trim() : "";
+  return raw || null;
+}
 
 /** Demo passenger directory — never had real data behind it in BusAttendant_Backend either. */
 const MOCK_PASSENGERS = [
@@ -84,12 +103,15 @@ function createAttendantExtrasRouter() {
       }
       if (topRoute === "—") topRoute = "No routes yet";
 
+      const scheduledDeparture = await resolveScheduledDepartureForSub(sub).catch(() => null);
+
       res.json({
         busNumber: "BUK-000",
         todayTickets: todayItems.length,
         todayRevenue,
         activePassengers,
         topRoute,
+        scheduledDeparture,
       });
     } catch (e) {
       res.status(500).json({ error: e.message || "dashboard summary failed" });
