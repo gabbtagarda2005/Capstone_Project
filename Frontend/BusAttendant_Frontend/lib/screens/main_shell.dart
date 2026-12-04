@@ -15,6 +15,7 @@ import '../services/assignment_cache.dart';
 import '../services/weather_advisory_controller.dart';
 import '../services/google_auth_service.dart';
 import '../services/gps_outbox_store.dart';
+import '../services/gps_signal_watchdog.dart';
 import '../services/live_fleet_socket.dart';
 import '../services/network_signal_tier.dart';
 import '../services/session_store.dart';
@@ -88,11 +89,12 @@ class _MainShellState extends State<MainShell> {
   Timer? _pingTimer;
   Timer? _gpsWatchTimer;
   String? _mapSyncError;
-  /// When the last ping actually reached the server (success branch of _pushOnePingOnce), not just
-  /// when one was attempted. A silently-stale fix (device returns a cached/last-known position with
-  /// no exception — common indoors or with a weak lock) never trips the catch-block warning below,
-  /// so _startGpsWatch also watches this clock independently (see _gpsSignalStaleWarning).
-  DateTime? _lastGoodPingAt;
+  /// Tracks fix freshness / service-enabled / permission state against the same staleness window
+  /// the backend uses for the phone's own GPS source (see GpsSignalWatchdog doc comment). A
+  /// silently-stale fix (device returns a cached/last-known position with no exception — common
+  /// indoors or with a weak lock) never trips the catch-block warning in _pushOnePingOnce, so
+  /// _startGpsWatch also polls this independently (see _checkGpsSignalStale).
+  final GpsSignalWatchdog _gpsWatchdog = GpsSignalWatchdog();
   LiveFleetSocket? _liveFleet;
   final GpsOutboxStore _gpsOutbox = GpsOutboxStore();
   final TicketOutboxStore _ticketOutbox = TicketOutboxStore();
@@ -450,11 +452,16 @@ class _MainShellState extends State<MainShell> {
     final pending = await _sosOutbox.drainAll();
     if (pending.isEmpty) return;
     for (final alert in pending) {
+      final lat = (alert['latitude'] as num?)?.toDouble();
+      final lng = (alert['longitude'] as num?)?.toDouble();
+      if (lat == null || lng == null || !GpsSignalWatchdog.isValidFix(lat, lng)) {
+        continue; // drainAll already filters these; this is a second gate before transmission.
+      }
       final r = await _api.postAttendantSos(
         attendantToken: t,
         ticketingToken: _ticketing,
-        latitude: (alert['latitude'] as num).toDouble(),
-        longitude: (alert['longitude'] as num).toDouble(),
+        latitude: lat,
+        longitude: lng,
         level: (alert['level'] ?? 'emergency').toString(),
         note: alert['note']?.toString(),
       );
@@ -462,8 +469,8 @@ class _MainShellState extends State<MainShell> {
         await _sosOutbox.enqueue(
           level: (alert['level'] ?? 'emergency').toString(),
           note: (alert['note'] ?? '').toString(),
-          latitude: (alert['latitude'] as num).toDouble(),
-          longitude: (alert['longitude'] as num).toDouble(),
+          latitude: lat,
+          longitude: lng,
         );
       }
     }
@@ -777,8 +784,20 @@ class _MainShellState extends State<MainShell> {
         return;
       }
       if (!_beaconLive || !mounted) return;
-      final ok = await _gpsHealthy();
-      if (!ok && mounted) {
+
+      // Mock/web-fallback GPS never reports OS-level service/permission state — treat both as
+      // healthy, same as _gpsHealthy() does for those modes.
+      final bypassOsChecks = _webMockGpsEnabled() || (kIsWeb && _webFallbackGps);
+      final serviceEnabled = bypassOsChecks || await Geolocator.isLocationServiceEnabled();
+      final perm = bypassOsChecks ? LocationPermission.whileInUse : await Geolocator.checkPermission();
+      final permissionGranted =
+          bypassOsChecks || perm == LocationPermission.whileInUse || perm == LocationPermission.always;
+      _gpsWatchdog
+        ..updateServiceEnabled(serviceEnabled)
+        ..updatePermissionGranted(permissionGranted);
+
+      if (!mounted) return;
+      if (!serviceEnabled || !permissionGranted) {
         _pingTimer?.cancel();
         setState(() => _gpsLost = true);
         return;
@@ -788,21 +807,27 @@ class _MainShellState extends State<MainShell> {
   }
 
   /// Backend fails this phone over to LILYGO hardware after PHONE_GPS_STALE_TIMEOUT_MS (10s) with no
-  /// valid fresh fix — see Backend/Admin_Backend/config/gpsThresholds.js. Warn the attendant shortly
-  /// after that same point so the warning never depends on a ping actually throwing: a weak/indoor
-  /// fix can resolve to a stale cached position with no exception at all, leaving the catch-block
-  /// warning in _pushOnePingOnce untouched and the attendant never told anything is wrong.
-  static const _gpsStaleWarningThreshold = Duration(seconds: 13);
-
+  /// valid fresh fix — see Backend/Admin_Backend/config/gpsThresholds.js. _gpsWatchdog uses that same
+  /// 10s window (GpsSignalWatchdog.defaultStaleTimeout) so the attendant's warning lines up with the
+  /// point the backend itself would already be routing around a dead phone GPS. Checked on a timer
+  /// (not just from a thrown exception) because a weak/indoor fix can resolve to a stale cached
+  /// position with no exception at all, which would otherwise leave _pushOnePingOnce's catch-block
+  /// warning untouched and the attendant never told anything is wrong.
   void _checkGpsSignalStale() {
-    final last = _lastGoodPingAt;
-    if (last == null || !mounted) return;
-    final staleFor = DateTime.now().difference(last);
-    if (staleFor < _gpsStaleWarningThreshold) return;
-    setState(() {
-      _mapSyncError =
-          'GPS signal lost — no location update in ${staleFor.inSeconds}s. Move to open sky or check your connection.';
-    });
+    if (!mounted) return;
+    final now = DateTime.now();
+    final status = _gpsWatchdog.statusAt(now);
+    final lastFix = _gpsWatchdog.lastValidFixAt;
+    final startedAt = _gpsWatchdog.watchStartedAt;
+    final staleSeconds = lastFix != null
+        ? now.difference(lastFix).inSeconds
+        : (startedAt != null ? now.difference(startedAt).inSeconds : null);
+    final msg = GpsSignalWatchdog.messageFor(status, staleSeconds: staleSeconds);
+    // Only ever *sets* a warning here — clearing one back to null on a healthy fix is the
+    // success branch of _pushOnePingOnce's job, so an unrelated error there (e.g. "GPS queued,
+    // no data connection") set moments earlier isn't silently wiped by this independent timer.
+    if (msg == null || msg == _mapSyncError) return;
+    setState(() => _mapSyncError = msg);
   }
 
   Future<void> _onRetryGpsVisibility() async {
@@ -936,9 +961,10 @@ class _MainShellState extends State<MainShell> {
 
   void _startPingLoop() {
     _pingTimer?.cancel();
-    // Grace period for the stale-signal watchdog (_checkGpsSignalStale) so a just-started session
-    // isn't flagged before its first ping has had a chance to land.
-    _lastGoodPingAt = DateTime.now();
+    // Fresh grace window for the stale-signal watchdog (_checkGpsSignalStale) so a just-started
+    // session isn't flagged before its first ping has had a chance to land.
+    _gpsWatchdog.reset();
+    _gpsWatchdog.start(DateTime.now());
     // Phone is the primary GPS source (see Backend/Admin_Backend/config/gpsThresholds.js —
     // PHONE_GPS_TIMEOUT_MS assumes ~3s cadence with headroom before LILYGO takes over).
     _pingTimer = Timer.periodic(const Duration(seconds: 3), (_) => _pushOnePing());
@@ -1053,8 +1079,10 @@ class _MainShellState extends State<MainShell> {
         }
       }
       unawaited(_flushGpsOutbox());
-      _lastGoodPingAt = DateTime.now();
-      if (mounted) {
+      // A silently-invalid fix (e.g. (0,0) before a real lock) must not read as a healthy signal —
+      // recordFix rejects it and lastValidFixAt / the banner below stay untouched.
+      final accepted = _gpsWatchdog.recordFix(DateTime.now(), latitude: lat, longitude: lng);
+      if (accepted && mounted) {
         setState(() {
           _mapSyncError = null;
         });
@@ -1129,8 +1157,22 @@ class _MainShellState extends State<MainShell> {
   }) async {
     final t = _token ?? '';
     if (t.isEmpty) return;
+
+    const locationUnavailableMessage =
+        'Location is not available yet. Please wait for a valid GPS fix before submitting.';
+    void showLocationUnavailable() {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(locationUnavailableMessage),
+          backgroundColor: TacticalColors.alertRed,
+        ),
+      );
+    }
+
+    Position pos;
     try {
-      final pos = await Geolocator.getCurrentPosition(
+      pos = await Geolocator.getCurrentPosition(
         locationSettings: kIsWeb
             ? WebSettings(
                 accuracy: LocationAccuracy.best,
@@ -1144,6 +1186,18 @@ class _MainShellState extends State<MainShell> {
                 timeLimit: Duration(seconds: 40),
               ),
       );
+    } catch (e) {
+      debugPrint('[SOS] could not acquire a location fix: $e');
+      showLocationUnavailable();
+      return;
+    }
+    // Never fabricate or send a (0,0)/out-of-range reading — the attendant must wait for a real fix.
+    if (!GpsSignalWatchdog.isValidFix(pos.latitude, pos.longitude)) {
+      showLocationUnavailable();
+      return;
+    }
+
+    try {
       final r = await _api.postAttendantSos(
         attendantToken: t,
         ticketingToken: _ticketing,

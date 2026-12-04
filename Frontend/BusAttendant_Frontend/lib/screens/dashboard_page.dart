@@ -11,12 +11,17 @@ class DashboardPage extends StatefulWidget {
     required this.authToken,
     required this.ticketingToken,
     required this.onSos,
+    @visibleForTesting this.summaryFuture,
   });
 
   final String displayName;
   final String authToken;
   final String ticketingToken;
   final VoidCallback onSos;
+
+  /// Test-only seam: when set, used instead of a real `fetchDashboardSummary` network call.
+  @visibleForTesting
+  final Future<ApiDashboardSummary>? summaryFuture;
 
   @override
   State<DashboardPage> createState() => _DashboardPageState();
@@ -32,10 +37,11 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   void initState() {
     super.initState();
-    _future = _api.fetchDashboardSummary(
-      token: widget.authToken,
-      ticketingToken: widget.ticketingToken,
-    );
+    _future = widget.summaryFuture ??
+        _api.fetchDashboardSummary(
+          token: widget.authToken,
+          ticketingToken: widget.ticketingToken,
+        );
   }
 
   String get _firstName {
@@ -111,6 +117,17 @@ class _DashboardPageState extends State<DashboardPage> {
                       Text(
                         _longDate(DateTime.now()),
                         style: t.bodySmall!.copyWith(color: textSecondary),
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Icon(Icons.schedule_rounded, size: 14, color: textSecondary),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Scheduled departure: ${formatScheduledDeparture(d.scheduledDeparture)}',
+                            style: t.bodySmall!.copyWith(color: textSecondary, fontWeight: FontWeight.w600),
+                          ),
+                        ],
                       ),
                     ],
                   ),

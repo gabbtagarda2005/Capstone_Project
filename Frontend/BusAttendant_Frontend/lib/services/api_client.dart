@@ -405,12 +405,15 @@ class ApiClient {
       throw Exception('Could not load dashboard (${res.statusCode})');
     }
     final map = jsonDecode(res.body) as Map<String, dynamic>;
+    final rawScheduledDeparture = map['scheduledDeparture']?.toString().trim();
     return ApiDashboardSummary(
       busNumber: (map['busNumber'] ?? '').toString(),
       todayTickets: (map['todayTickets'] as num?)?.toInt() ?? 0,
       todayRevenue: (map['todayRevenue'] as num?)?.toDouble() ?? 0,
       activePassengers: (map['activePassengers'] as num?)?.toInt() ?? 0,
       topRoute: (map['topRoute'] ?? '').toString(),
+      scheduledDeparture:
+          rawScheduledDeparture != null && rawScheduledDeparture.isNotEmpty ? rawScheduledDeparture : null,
     );
   }
 
@@ -1220,6 +1223,7 @@ class ApiDashboardSummary {
     required this.todayRevenue,
     required this.activePassengers,
     required this.topRoute,
+    this.scheduledDeparture,
   });
 
   final String busNumber;
@@ -1227,6 +1231,25 @@ class ApiDashboardSummary {
   final double todayRevenue;
   final int activePassengers;
   final String topRoute;
+  /// Raw "HH:mm" (24h) from the Schedule board, already Manila wall-clock time — null when the
+  /// attendant has no assigned bus or it hasn't been dispatched today. Use
+  /// [formatScheduledDeparture] to render it (or the "Not scheduled" fallback) for display.
+  final String? scheduledDeparture;
+}
+
+/// "06:00" -> "6:00 AM"; null/blank/unparsable -> "Not scheduled". Never substitutes a different
+/// time (e.g. trip creation time) for a genuinely missing schedule — TC-TD-04.
+String formatScheduledDeparture(String? raw) {
+  final s = raw?.trim() ?? '';
+  if (s.isEmpty) return 'Not scheduled';
+  final parts = s.split(':');
+  if (parts.length < 2) return 'Not scheduled';
+  final h = int.tryParse(parts[0]);
+  final m = int.tryParse(parts[1]);
+  if (h == null || m == null || h < 0 || h > 23 || m < 0 || m > 59) return 'Not scheduled';
+  final period = h < 12 ? 'AM' : 'PM';
+  final h12 = h % 12 == 0 ? 12 : h % 12;
+  return '$h12:${m.toString().padLeft(2, '0')} $period';
 }
 
 class ApiIssueTicketResult {
